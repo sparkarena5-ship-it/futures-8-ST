@@ -19,6 +19,16 @@ TP_DOLLARS = 30.0
 SL_DOLLARS = -10.0
 TRAIL_START = 25.0
 TRAIL_LOCK = 22.0
+
+NEW_PLAN_STRATEGIES = {
+    "EMA 9/15 Crossover (Multi-Coin)",
+    "S/R Rejection + 15m L/S Plan",
+    "S/R Rejection + 15m Auto",
+    "S/R Rejection + EMA 20/50",
+}
+NEW_TRAIL_START = 12.0
+NEW_TRAIL_DRAWDOWN = 3.0
+
 MAX_OPEN_TRADES = 5
 LOGS_ROOT_DIR = "strategy_logs"
 STATE_FILE = "bot_state.json"
@@ -603,6 +613,7 @@ class FuturesBotEngine:
                 changed = False
                 for s, cs in STRATEGY_COINS.items():
                     upnl = 0.0
+                    is_new_plan = s in NEW_PLAN_STRATEGIES
                     for c in cs:
                         if c not in dfs:
                             continue
@@ -615,17 +626,32 @@ class FuturesBotEngine:
                                 pnl = self._pnl(pos, p)
                                 pos["current_price"], pos["live_pnl"] = p, pnl
                                 pos["peak_pnl"] = max(float(pos["peak_pnl"]), pnl)
-                                if float(pos["peak_pnl"]) >= TRAIL_START:
-                                    pos["trail_active"] = True
+                                peak_val = float(pos["peak_pnl"])
                                 reason = None
-                                if is_price_liquidated(pos["side"], p, liq_p, pnl):
-                                    reason = f"LIQUIDATED (@ {liq_p:.4f})"
-                                elif pnl >= TP_DOLLARS:
-                                    reason = f"TP (+${TP_DOLLARS:.0f})"
-                                elif pnl <= SL_DOLLARS:
-                                    reason = f"SL (${SL_DOLLARS:.0f})"
-                                elif pos["trail_active"] and pnl <= TRAIL_LOCK:
-                                    reason = f"Trail Lock (+${TRAIL_LOCK:.0f})"
+
+                                if is_new_plan:
+                                    if peak_val > NEW_TRAIL_START:
+                                        pos["trail_active"] = True
+                                        pos["trail_stop_pnl"] = peak_val - NEW_TRAIL_DRAWDOWN
+                                    if is_price_liquidated(pos["side"], p, liq_p, pnl):
+                                        reason = f"LIQUIDATED (@ {liq_p:.4f})"
+                                    elif pnl <= SL_DOLLARS:
+                                        reason = f"SL (${SL_DOLLARS:.0f})"
+                                    elif pos.get("trail_active") and pnl <= (peak_val - NEW_TRAIL_DRAWDOWN):
+                                        lock_lvl = peak_val - NEW_TRAIL_DRAWDOWN
+                                        reason = f"Dynamic Trail (-$3 from Peak +${peak_val:.2f} -> +${lock_lvl:.2f})"
+                                else:
+                                    if peak_val >= TRAIL_START:
+                                        pos["trail_active"] = True
+                                    if is_price_liquidated(pos["side"], p, liq_p, pnl):
+                                        reason = f"LIQUIDATED (@ {liq_p:.4f})"
+                                    elif pnl >= TP_DOLLARS:
+                                        reason = f"TP (+${TP_DOLLARS:.0f})"
+                                    elif pnl <= SL_DOLLARS:
+                                        reason = f"SL (${SL_DOLLARS:.0f})"
+                                    elif pos["trail_active"] and pnl <= TRAIL_LOCK:
+                                        reason = f"Trail Lock (+${TRAIL_LOCK:.0f})"
+
                                 if reason:
                                     self._close_locked(st, c, pos, p, pnl, reason)
                                     del st["open_positions"][c]
@@ -662,12 +688,35 @@ class FuturesBotEngine:
         with self.lock:
             s = self.selected_strategy
             st = self.strategy_states[s]
+            is_new_plan = s in NEW_PLAN_STRATEGIES
+            positions_out = []
+            for c, p in st["open_positions"].items():
+                if is_new_plan:
+                    if p.get("trail_active"):
+                        lock_val = float(p["peak_pnl"]) - NEW_TRAIL_DRAWDOWN
+                        trail_txt = f"+${lock_val:.2f} ACTIVE (-$3)"
+                    else:
+                        trail_txt = "Waiting (>$12)"
+                else:
+                    trail_txt = f"+${TRAIL_LOCK:.0f} ACTIVE" if p.get("trail_active") else "Waiting (+$25)"
+                positions_out.append({
+                    "coin": c,
+                    "strategy": p["strategy"],
+                    "side": p["side"],
+                    "entry": f"{p['entry']:.4f}",
+                    "liq_price": f"{p['liq_price']:.4f}",
+                    "current": f"{p['current_price']:.4f}",
+                    "live_pnl": f"${p['live_pnl']:+.2f}",
+                    "live_pnl_num": p["live_pnl"],
+                    "peak_pnl": f"${p['peak_pnl']:+.2f}",
+                    "trail_lock": trail_txt,
+                })
             return {
                 "running": self.running, "dry_run": self.dry_run, "strategies": self.strategy_names,
                 "selected_strategy": s, "max_open_trades": MAX_OPEN_TRADES, "open_count": len(st["open_positions"]),
                 "liquidations": st["liquidated_count"], "unrealized_pnl": st["unrealized_pnl"], "realized_pnl": st["realized_pnl"],
                 "scanner": [{"coin": c, **st["scanner_rows"][c]} for c in st["coins"]],
-                "positions": [{"coin": c, "strategy": p["strategy"], "side": p["side"], "entry": f"{p['entry']:.4f}", "liq_price": f"{p['liq_price']:.4f}", "current": f"{p['current_price']:.4f}", "live_pnl": f"${p['live_pnl']:+.2f}", "live_pnl_num": p["live_pnl"], "peak_pnl": f"${p['peak_pnl']:+.2f}", "trail_lock": f"+${TRAIL_LOCK:.0f} ACTIVE" if p.get("trail_active") else "Waiting (+$25)"} for c, p in st["open_positions"].items()],
+                "positions": positions_out,
                 "history": [{"time": t["time"], "coin": t["coin"], "side": t["side"], "entry": f"{t['entry']:.4f}", "liq_price": f"{t['liq_price']:.4f}", "exit": f"{t['exit']:.4f}", "pnl": f"${t['pnl']:+.2f}", "pnl_num": t["pnl"], "reason": t["reason"]} for t in reversed(st["closed_trades"])],
                 "logs": list(st["log_lines"]), "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
